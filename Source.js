@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AniList AutoLiker by ~Shipuu
 // @namespace    http://tampermonkey.net/
-// @version      9.4
+// @version      9.5
 // @description  Auto-like AniList activities with cache, auto-continue, status overlay, and a debug tool
 // @match        https://anilist.co/*
 // @noframes
@@ -14,7 +14,8 @@
 'use strict';
 
 // ===== SETTINGS =====
-const BLACKLIST_USER = "Shipuu";
+const DEFAULT_BLACKLIST = ["Shipuu"];   // isi awal blacklist (hanya dipakai saat belum pernah disimpan)
+const BLACKLIST_KEY = "al_blacklist";   // blacklist disimpan permanen, dikelola lewat menu Blacklist
 const DELAY = 0;                  // jeda per worker (ms); 0 = tanpa jeda
 const CONCURRENCY = 20;            // jumlah request like yang jalan bersamaan
 const CACHE_KEY = "al_liked_cache";       // HANYA activity yang benar-benar sudah ter-like
@@ -87,6 +88,40 @@ function saveSet(key, set, replace) {
 const likedCache = loadSet(CACHE_KEY);
 const skipCache = loadSet(SKIP_KEY);
 const pendingRestore = loadSet(PENDING_KEY);
+
+// Blacklist: Map huruf-kecil -> nama asli (perbandingan tidak peka huruf besar/kecil)
+function loadBlacklist() {
+
+    const fallback = () => new Map(DEFAULT_BLACKLIST.map(n => [n.toLowerCase(), n]));
+
+    try {
+
+        const raw = localStorage.getItem(BLACKLIST_KEY);
+
+        if (raw === null) return fallback();
+
+        const arr = JSON.parse(raw);
+
+        if (!Array.isArray(arr)) return fallback();
+
+        return new Map(
+            arr
+                .filter(n => typeof n === "string" && n.trim())
+                .map(n => [n.trim().toLowerCase(), n.trim()])
+        );
+
+    } catch (e) {
+        return fallback();
+    }
+}
+
+function saveBlacklist() {
+    try {
+        localStorage.setItem(BLACKLIST_KEY, JSON.stringify([...blacklist.values()]));
+    } catch (e) { /* storage penuh / diblokir: abaikan */ }
+}
+
+let blacklist = loadBlacklist();
 
 const sessionSkip = new Set();      // gagal berulang: dilewati selama sesi ini saja
 const attempts = new Map();         // id -> jumlah percobaan gagal
@@ -355,10 +390,7 @@ function scan() {
 
         const username = res.user;
 
-        if (
-            username &&
-            username.toLowerCase() === BLACKLIST_USER.toLowerCase()
-        ) {
+        if (username && blacklist.has(username.toLowerCase())) {
             stats.black++;
             continue;
         }
@@ -933,6 +965,8 @@ const ICONS = {
     auto: '<polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>',
     log: '<line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>',
     debug: '<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>',
+    blacklist: '<path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="18" y1="8" x2="23" y2="13"/><line x1="23" y1="8" x2="18" y2="13"/>',
+    x: '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
     token: '<path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.778-7.778zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/>',
     clear: '<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>'
 };
@@ -962,7 +996,7 @@ function makeItem(label, icon, key) {
 
     b.appendChild(ico);
     b.appendChild(lab);
-    b.appendChild(k);
+    if (key) b.appendChild(k);
 
     b._label = lab;
 
@@ -985,6 +1019,7 @@ const logBtn = makeItem("Log", ICONS.log, "]");
 const dbgBtn = makeItem("Debug", ICONS.debug, "-");
 const tokenBtn = makeItem("Token", ICONS.token, "0");
 const clearBtn = makeItem("Clear", ICONS.clear, "=");
+const blBtn = makeItem("Blacklist", ICONS.blacklist, "");
 
 // Trigger dropdown (gaya link navbar AniList)
 const trigger = document.createElement("button");
@@ -1004,7 +1039,7 @@ trigger.appendChild(trigChev);
 const card = document.createElement("div");
 card.className = "al-card";
 
-[autoBtn, contBtn, makeSep(), logBtn, dbgBtn, makeSep(), tokenBtn, clearBtn].forEach(el => card.appendChild(el));
+[autoBtn, contBtn, makeSep(), blBtn, logBtn, dbgBtn, makeSep(), tokenBtn, clearBtn].forEach(el => card.appendChild(el));
 
 // Index untuk animasi muncul bertahap
 [...card.children].forEach((el, i) => el.style.setProperty("--i", i));
@@ -1034,6 +1069,253 @@ toolbar.addEventListener("mouseleave", () => toolbar.classList.remove("al-open")
 
 document.addEventListener("click", e => {
     if (!toolbar.contains(e.target)) toolbar.classList.remove("al-open");
+});
+
+// ===== BLACKLIST UI =====
+
+// Terima username biasa, @username, atau link profil (https://anilist.co/user/Nama/)
+function parseUsername(input) {
+
+    let s = String(input || "").trim();
+
+    const m = s.match(/user\/([^\/?#\s]+)/i);
+
+    if (m) s = m[1];
+
+    s = s.replace(/^@/, "").trim();
+
+    try { s = decodeURIComponent(s); } catch (e) { /* biarkan apa adanya */ }
+
+    return /^[A-Za-z0-9_]{1,30}$/.test(s) ? s : null;
+}
+
+const blBackdrop = document.createElement("div");
+blBackdrop.className = "al-modal-backdrop";
+
+const blModal = document.createElement("div");
+blModal.className = "al-modal";
+blModal.setAttribute("role", "dialog");
+blModal.setAttribute("aria-label", "Blacklist");
+
+const blHead = document.createElement("div");
+blHead.className = "al-modal-head";
+
+const blTitle = document.createElement("span");
+blTitle.className = "al-modal-title";
+blTitle.textContent = "Blacklist";
+
+const blClose = document.createElement("button");
+blClose.type = "button";
+blClose.className = "al-modal-close";
+blClose.title = "Close";
+blClose.innerHTML = svgIcon(ICONS.x, 16);
+
+blHead.appendChild(blTitle);
+blHead.appendChild(blClose);
+
+const blDesc = document.createElement("p");
+blDesc.className = "al-modal-desc";
+blDesc.textContent = "Activity dari user di daftar ini akan dilewati. Bisa isi beberapa username sekaligus (pisahkan dengan spasi atau koma), atau tempel link profil.";
+
+const blForm = document.createElement("div");
+blForm.className = "al-modal-form";
+
+const blInput = document.createElement("input");
+blInput.type = "text";
+blInput.className = "al-input";
+blInput.placeholder = "Username AniList...";
+blInput.autocomplete = "off";
+blInput.spellcheck = false;
+
+const blAdd = document.createElement("button");
+blAdd.type = "button";
+blAdd.className = "al-add";
+blAdd.textContent = "Add";
+
+blForm.appendChild(blInput);
+blForm.appendChild(blAdd);
+
+const blMsg = document.createElement("div");
+blMsg.className = "al-modal-msg";
+
+const blList = document.createElement("div");
+blList.className = "al-bl-list";
+
+const blFoot = document.createElement("div");
+blFoot.className = "al-modal-foot";
+
+[blHead, blDesc, blForm, blMsg, blList, blFoot].forEach(el => blModal.appendChild(el));
+blBackdrop.appendChild(blModal);
+document.body.appendChild(blBackdrop);
+
+function setBlMsg(text, isError) {
+    blMsg.textContent = text || "";
+    blMsg.classList.toggle("err", !!isError);
+}
+
+function renderBlacklist() {
+
+    blList.textContent = "";
+
+    const names = [...blacklist.values()].sort((a, b) =>
+        a.toLowerCase().localeCompare(b.toLowerCase())
+    );
+
+    if (names.length === 0) {
+
+        const empty = document.createElement("div");
+        empty.className = "al-bl-empty";
+        empty.textContent = "Belum ada user di blacklist.";
+        blList.appendChild(empty);
+    }
+
+    for (const name of names) {
+
+        const row = document.createElement("div");
+        row.className = "al-bl-row";
+
+        const link = document.createElement("a");
+        link.className = "al-bl-name";
+        link.href = "/user/" + encodeURIComponent(name) + "/";
+        link.target = "_blank";
+        link.rel = "noopener";
+        link.textContent = name;
+
+        const del = document.createElement("button");
+        del.type = "button";
+        del.className = "al-bl-del";
+        del.title = "Remove " + name;
+        del.innerHTML = svgIcon(ICONS.x, 14);
+        del.addEventListener("click", () => removeUser(name));
+
+        row.appendChild(link);
+        row.appendChild(del);
+        blList.appendChild(row);
+    }
+
+    blFoot.textContent = names.length + (names.length === 1 ? " user" : " users") + " blacklisted";
+}
+
+function addUsers(raw) {
+
+    const tokens = String(raw || "").split(/[\s,;]+/).filter(Boolean);
+
+    if (tokens.length === 0) {
+        setBlMsg("Masukkan username dulu.", true);
+        return false;
+    }
+
+    let added = 0;
+    let dup = 0;
+    let bad = 0;
+    let last = "";
+
+    for (const t of tokens) {
+
+        const name = parseUsername(t);
+
+        if (!name) { bad++; continue; }
+
+        const key = name.toLowerCase();
+
+        if (blacklist.has(key)) { dup++; continue; }
+
+        blacklist.set(key, name);
+        added++;
+        last = name;
+    }
+
+    if (added) {
+        saveBlacklist();
+        renderBlacklist();
+        log(`🚫 Blacklisted ${added === 1 ? last : added + " users"}`);
+    }
+
+    if (tokens.length === 1 && !added) {
+
+        setBlMsg(
+            bad
+                ? "Username tidak valid (hanya huruf, angka, dan underscore)."
+                : `${blacklist.get(parseUsername(tokens[0]).toLowerCase())} sudah ada di blacklist.`,
+            true
+        );
+
+        return false;
+    }
+
+    const notes = [];
+
+    if (dup) notes.push(`${dup} sudah ada`);
+    if (bad) notes.push(`${bad} tidak valid`);
+
+    if (added) {
+        setBlMsg(
+            (added === 1 ? `${last} ditambahkan` : `${added} user ditambahkan`) +
+            (notes.length ? ` (${notes.join(", ")})` : "") + ".",
+            false
+        );
+    } else {
+        setBlMsg(notes.join(", ") + ".", true);
+    }
+
+    return added > 0;
+}
+
+function removeUser(name) {
+
+    blacklist.delete(name.toLowerCase());
+
+    saveBlacklist();
+    renderBlacklist();
+
+    setBlMsg(`${name} dihapus dari blacklist.`, false);
+
+    log(`✅ Removed ${name} from blacklist`);
+}
+
+function openBlacklist() {
+
+    // Muat ulang dari storage supaya sinkron kalau ada tab lain yang mengubahnya
+    blacklist = loadBlacklist();
+
+    renderBlacklist();
+    setBlMsg("", false);
+
+    toolbar.classList.remove("al-open");
+    blBackdrop.classList.add("show");
+
+    setTimeout(() => blInput.focus(), 80);
+}
+
+function closeBlacklist() {
+    blBackdrop.classList.remove("show");
+}
+
+function submitBlacklist() {
+
+    if (addUsers(blInput.value)) blInput.value = "";
+
+    blInput.focus();
+}
+
+blBtn.addEventListener("click", openBlacklist);
+blClose.addEventListener("click", closeBlacklist);
+blAdd.addEventListener("click", submitBlacklist);
+
+blInput.addEventListener("keydown", e => {
+
+    if (e.key === "Enter") {
+        e.preventDefault();
+        submitBlacklist();
+    }
+});
+
+blBackdrop.addEventListener("mousedown", e => {
+    if (e.target === blBackdrop) closeBlacklist();
+});
+
+document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && blBackdrop.classList.contains("show")) closeBlacklist();
 });
 
 function mountToolbar() {
@@ -1322,6 +1604,205 @@ styleTag.textContent = `
         margin-left: 8px;
         opacity: 1;
         animation: al-pulse 1.2s infinite;
+    }
+
+    .al-modal-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 10050;
+        display: flex;
+        align-items: flex-start;
+        justify-content: center;
+        padding: 12vh 16px 0;
+        background: rgba(6, 13, 25, .55);
+        -webkit-backdrop-filter: blur(3px);
+        backdrop-filter: blur(3px);
+        font-family: inherit;
+        opacity: 0;
+        visibility: hidden;
+        pointer-events: none;
+        transition: opacity .2s ease, visibility 0s linear .2s;
+    }
+
+    .al-modal-backdrop.show {
+        opacity: 1;
+        visibility: visible;
+        pointer-events: auto;
+        transition: opacity .2s ease, visibility 0s;
+    }
+
+    .al-modal {
+        width: 380px;
+        max-width: 100%;
+        padding: 16px;
+        border-radius: 6px;
+        background: rgba(var(--color-foreground, 21, 31, 46), .96);
+        border: 1px solid rgba(159, 173, 189, .1);
+        box-shadow: 0 20px 50px rgba(0, 0, 0, .45);
+        color: rgb(var(--color-text, 159, 173, 189));
+        transform: translateY(-14px);
+        transition: transform .28s cubic-bezier(.2, .8, .2, 1);
+    }
+
+    .al-modal-backdrop.show .al-modal {
+        transform: none;
+    }
+
+    .al-modal-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 6px;
+    }
+
+    .al-modal-title {
+        font-size: 15px;
+        font-weight: 700;
+    }
+
+    .al-modal-close,
+    .al-bl-del,
+    .al-add {
+        appearance: none;
+        border: 0;
+        cursor: pointer;
+        font: inherit;
+        color: inherit;
+    }
+
+    .al-modal-close {
+        display: inline-flex;
+        padding: 6px;
+        border-radius: 4px;
+        background: transparent;
+        transition: background-color .16s ease, color .16s ease;
+    }
+
+    .al-modal-close:hover {
+        background: rgba(159, 173, 189, .1);
+        color: rgb(var(--color-blue, 61, 180, 242));
+    }
+
+    .al-modal-desc {
+        margin: 0 0 12px;
+        font-size: 12px;
+        line-height: 1.5;
+        opacity: .8;
+    }
+
+    .al-modal-form {
+        display: flex;
+        gap: 8px;
+    }
+
+    .al-input {
+        flex: 1;
+        min-width: 0;
+        padding: 8px 10px;
+        border-radius: 4px;
+        border: 1px solid rgba(159, 173, 189, .18);
+        background: rgba(var(--color-background, 11, 22, 34), .8);
+        color: inherit;
+        font: inherit;
+        font-size: 13px;
+        outline: none;
+        transition: border-color .16s ease;
+    }
+
+    .al-input::placeholder {
+        opacity: .55;
+    }
+
+    .al-input:focus {
+        border-color: rgb(var(--color-blue, 61, 180, 242));
+    }
+
+    .al-add {
+        padding: 8px 14px;
+        border-radius: 4px;
+        background: rgba(159, 173, 189, .12);
+        font-size: 13px;
+        font-weight: 600;
+        transition: background-color .16s ease, color .16s ease;
+    }
+
+    .al-add:hover {
+        background: rgba(159, 173, 189, .2);
+        color: rgb(var(--color-blue, 61, 180, 242));
+    }
+
+    .al-modal-msg {
+        min-height: 16px;
+        margin: 8px 0 6px;
+        font-size: 12px;
+    }
+
+    .al-modal-msg.err {
+        color: rgb(232, 93, 117);
+    }
+
+    .al-bl-list {
+        max-height: 260px;
+        overflow-y: auto;
+        overscroll-behavior: contain;
+        scrollbar-width: thin;
+    }
+
+    .al-bl-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 6px 8px;
+        border-radius: 4px;
+        transition: background-color .16s ease;
+    }
+
+    .al-bl-row:hover {
+        background: rgba(159, 173, 189, .08);
+    }
+
+    .al-bl-name {
+        color: inherit;
+        font-size: 13px;
+        font-weight: 500;
+        text-decoration: none;
+        overflow-wrap: anywhere;
+        transition: color .16s ease;
+    }
+
+    .al-bl-name:hover {
+        color: rgb(var(--color-blue, 61, 180, 242));
+    }
+
+    .al-bl-del {
+        display: inline-flex;
+        padding: 5px;
+        border-radius: 4px;
+        background: transparent;
+        opacity: .7;
+        transition: opacity .16s ease, color .16s ease, background-color .16s ease;
+    }
+
+    .al-bl-del:hover {
+        opacity: 1;
+        color: rgb(232, 93, 117);
+        background: rgba(232, 93, 117, .12);
+    }
+
+    .al-bl-empty {
+        padding: 14px 8px;
+        text-align: center;
+        font-size: 12px;
+        opacity: .7;
+    }
+
+    .al-modal-foot {
+        margin-top: 10px;
+        padding-top: 10px;
+        border-top: 1px solid rgba(159, 173, 189, .12);
+        font-size: 11px;
+        opacity: .7;
     }
 `;
 
