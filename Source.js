@@ -1,9 +1,10 @@
 // ==UserScript==
 // @name         AniList AutoLiker by ~Shipuu
 // @namespace    http://tampermonkey.net/
-// @version      9.1
+// @version      9.4
 // @description  Auto-like AniList activities with cache, auto-continue, status overlay, and a debug tool
 // @match        https://anilist.co/*
+// @noframes
 // @grant        GM_xmlhttpRequest
 // @connect      anilist.co
 // @connect      graphql.anilist.co
@@ -16,14 +17,24 @@
 const BLACKLIST_USER = "Shipuu";
 const DELAY = 0;                  // jeda per worker (ms); 0 = tanpa jeda
 const CONCURRENCY = 20;            // jumlah request like yang jalan bersamaan
-const CACHE_KEY = "al_liked_cache";
+const CACHE_KEY = "al_liked_cache";       // HANYA activity yang benar-benar sudah ter-like
+const SKIP_KEY = "al_skip_cache";         // activity yang tidak bisa di-like (permanen), terpisah dari liked
+const PENDING_KEY = "al_pending_restore"; // activity yang tidak sengaja ter-unlike dan harus di-like lagi
 
-const RATE_LIMIT_WAIT = 65;        // detik (1 menit 5 detik)
+const RATE_LIMIT_WAIT = 65;        // detik (minimal), dinaikkan otomatis kalau server kirim Retry-After
 const SCROLL_STEP = 90;            // px per tick
 const SCROLL_TICK = 50;            // ms per tick
 const SCROLL_MAX_WAIT = 20000;     // ms cari activity baru sebelum dianggap habis
 const LOAD_MORE_COOLDOWN = 1500;   // ms jeda antar klik Load More
-const MAX_CONSECUTIVE_ERRORS = 3;  // berhenti kalau error tak dikenal berturut-turut
+const MAX_CONSECUTIVE_ERRORS = 3;  // berhenti kalau error GraphQL tak dikenal berturut-turut
+
+const REQUEST_TIMEOUT = 15000;     // ms, batas waktu tiap request
+const MAX_ATTEMPTS = 3;            // percobaan per activity sebelum dilewati selama sesi ini
+const TRANSIENT_STREAK_LIMIT = 4;  // gagal tanpa respons jelas berturut-turut -> dianggap rate limit
+const SUSPECT_CYCLES_MAX = 4;      // siklus "dugaan rate limit" tanpa satu pun sukses -> auto mode berhenti
+
+const LIKE_LIMIT = 30;             // batas like per jendela waktu dari AniList
+const LIMIT_WINDOW_MS = 60000;     // lebar jendela (ms); lewat dari ini hitungan di-reset
 
 const SITE_ENDPOINT = "https://anilist.co/graphql";
 const API_ENDPOINT = "https://graphql.anilist.co";
@@ -38,31 +49,154 @@ mutation($id:Int,$type:LikeableType){
     }
 }`;
 
-// ===== STATE =====
-let likedCache;
+// Query baca-saja (idempotent) untuk memastikan status like tanpa mengubah apa pun
+const STATE_QUERY = `
+query($id:Int){
+    Activity(id:$id){
+        ... on ListActivity { id isLiked }
+        ... on TextActivity { id isLiked }
+        ... on MessageActivity { id isLiked }
+    }
+}`;
 
-try {
-    likedCache = new Set(JSON.parse(localStorage.getItem(CACHE_KEY) || "[]"));
-} catch (e) {
-    likedCache = new Set();
+const PROBE_QUERY = "query{Viewer{id name}}";
+
+// ===== STATE =====
+function loadSet(key) {
+    try {
+        return new Set(JSON.parse(localStorage.getItem(key) || "[]"));
+    } catch (e) {
+        return new Set();
+    }
 }
 
-const sessionSkip = new Set();     // gagal sementara: tidak disimpan permanen
-const pendingRestore = new Set();  // activity yang ter-unlike tidak sengaja, harus di-like lagi
+// replace=false: digabung dengan isi storage (aman kalau ada 2 tab); replace=true: timpa penuh
+function saveSet(key, set, replace) {
+    try {
+        let out = set;
+
+        if (!replace) {
+            const stored = JSON.parse(localStorage.getItem(key) || "[]");
+            out = new Set([...stored, ...set]);
+        }
+
+        localStorage.setItem(key, JSON.stringify([...out]));
+    } catch (e) { /* storage penuh / diblokir: abaikan, jangan sampai script macet */ }
+}
+
+const likedCache = loadSet(CACHE_KEY);
+const skipCache = loadSet(SKIP_KEY);
+const pendingRestore = loadSet(PENDING_KEY);
+
+const sessionSkip = new Set();      // gagal berulang: dilewati selama sesi ini saja
+const attempts = new Map();         // id -> jumlah percobaan gagal
+const restoreFails = new Map();     // id -> jumlah gagal restore
 
 let autoMode = false;
 let busy = false;
 let consecutiveErrors = 0;
+let transientStreak = 0;
+let suspectCycles = 0;
+let lastRetryAfter = 0;
+
 let workingTransport = null;
+const badTransports = new Set();
+let probePromise = null;
 
 const startTs = Date.now();
 
+// Hitungan like dalam jendela limit: setelah LIKE_LIMIT tercapai, 1 activity dipakai sebagai probe
+let windowLikes = 0;
+let windowStart = 0;
+
+function currentWindowLikes() {
+
+    if (windowStart && Date.now() - windowStart > LIMIT_WINDOW_MS) {
+        windowLikes = 0;
+        windowStart = 0;
+    }
+
+    return windowLikes;
+}
+
+function countLike() {
+
+    if (!windowStart) windowStart = Date.now();
+
+    windowLikes++;
+}
+
+function resetWindow() {
+    windowLikes = 0;
+    windowStart = 0;
+}
+
 function saveCache() {
-    localStorage.setItem(CACHE_KEY, JSON.stringify([...likedCache]));
+    saveSet(CACHE_KEY, likedCache, false);
+    saveSet(SKIP_KEY, skipCache, false);
+    saveSet(PENDING_KEY, pendingRestore, true);
+}
+
+// Timer berbasis Web Worker: tidak diperlambat browser saat tab ada di background.
+// Kalau Worker diblokir (mis. CSP), otomatis kembali ke setTimeout biasa.
+const timerWaiters = new Map();
+let timerSeq = 0;
+let timerWorker = null;
+
+try {
+
+    const src = "self.onmessage=function(e){var d=e.data;setTimeout(function(){self.postMessage(d.id)},d.ms)};";
+    const url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
+
+    timerWorker = new Worker(url);
+
+    timerWorker.onmessage = e => {
+
+        const w = timerWaiters.get(e.data);
+
+        if (w) {
+            timerWaiters.delete(e.data);
+            clearTimeout(w.t);
+            w.res();
+        }
+    };
+
+    timerWorker.onerror = () => {
+
+        timerWorker = null;
+
+        for (const [id, w] of timerWaiters) {
+            timerWaiters.delete(id);
+            clearTimeout(w.t);
+            setTimeout(w.res, Math.max(0, w.at + w.ms - Date.now()));
+        }
+    };
+
+} catch (e) {
+    timerWorker = null;
 }
 
 function sleep(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
+
+    return new Promise(resolve => {
+
+        if (!timerWorker) {
+            setTimeout(resolve, ms);
+            return;
+        }
+
+        const id = ++timerSeq;
+        const w = { res: resolve, ms, at: Date.now(), t: null };
+
+        // Penjaga cadangan kalau worker diam-diam tidak merespons
+        w.t = setTimeout(() => {
+            if (timerWaiters.delete(id)) resolve();
+        }, ms + 1500);
+
+        timerWaiters.set(id, w);
+
+        timerWorker.postMessage({ id, ms });
+    });
 }
 
 // ===== DOM HELPERS =====
@@ -180,7 +314,7 @@ function scan() {
 
     const stats = {
         buttons: 0, replies: 0, liked: 0,
-        noId: 0, black: 0, cached: 0, skipped: 0, dup: 0
+        noId: 0, black: 0, cached: 0, dead: 0, skipped: 0, dup: 0
     };
 
     const list = [];
@@ -230,6 +364,7 @@ function scan() {
         }
 
         if (likedCache.has(res.id)) { stats.cached++; continue; }
+        if (skipCache.has(res.id)) { stats.dead++; continue; }
         if (sessionSkip.has(res.id)) { stats.skipped++; continue; }
         if (seen.has(res.id)) { stats.dup++; continue; }
 
@@ -261,7 +396,7 @@ function findLoadMore() {
     return null;
 }
 
-// ===== API =====
+// ===== TOKEN =====
 
 const JWT_RE = /^eyJ[\w-]+\.[\w-]+\.[\w-]+$/;
 
@@ -284,7 +419,7 @@ function findJwtIn(value, depth) {
 }
 
 // Cari token: manual dulu, lalu scan localStorage & cookie (token AniList berupa JWT)
-function getTokenInfo() {
+function scanTokenInfo() {
 
     try {
         const manual = localStorage.getItem(MANUAL_TOKEN_KEY);
@@ -297,7 +432,7 @@ function getTokenInfo() {
 
             const key = localStorage.key(i);
 
-            if (key === CACHE_KEY) continue;
+            if (key === CACHE_KEY || key === SKIP_KEY || key === PENDING_KEY) continue;
 
             const raw = localStorage.getItem(key);
 
@@ -323,7 +458,10 @@ function getTokenInfo() {
             if (idx < 0) continue;
 
             const name = c.slice(0, idx).trim();
-            const val = decodeURIComponent(c.slice(idx + 1).trim());
+            let val = c.slice(idx + 1).trim();
+
+            try { val = decodeURIComponent(val); } catch (e) { /* biarkan apa adanya */ }
+
             const t = findJwtIn(val, 0);
 
             if (t) return { token: t, source: "cookie:" + name };
@@ -334,8 +472,85 @@ function getTokenInfo() {
     return { token: null, source: "none" };
 }
 
+// Hasil scan di-memo 15 detik supaya 20 worker tidak scan localStorage di setiap request
+let tokenMemo = null;
+let tokenMemoAt = 0;
+
+function getTokenInfo() {
+
+    const now = Date.now();
+
+    if (!tokenMemo || now - tokenMemoAt > 15000) {
+        tokenMemo = scanTokenInfo();
+        tokenMemoAt = now;
+    }
+
+    return tokenMemo;
+}
+
 function getToken() {
     return getTokenInfo().token;
+}
+
+function resetTokenState() {
+    tokenMemo = null;
+    workingTransport = null;
+    badTransports.clear();
+}
+
+// ===== API: lapisan request =====
+
+function parseRetryAfter(v) {
+    const n = parseInt(v, 10);
+    return isNaN(n) ? 0 : n;
+}
+
+// Bentuk hasil seragam. HTTP 429 SELALU ditandai rateLimited, apa pun isi body-nya
+// (body 429 sering bukan JSON, dan dulu itu terbaca sebagai error biasa -> activity ter-skip)
+function buildResult(httpStatus, text, retryAfter) {
+
+    let json = null;
+    let errors = [];
+    let error = null;
+
+    try {
+        json = JSON.parse(text);
+        errors = (json && json.errors) || [];
+    } catch (e) {
+        error = "parse";
+        errors = [{ message: "JSON Parse Error (HTTP " + httpStatus + ")" }];
+    }
+
+    return {
+        httpStatus,
+        json,
+        errors,
+        error,
+        retryAfter: retryAfter || 0,
+        rateLimited: httpStatus === 429
+    };
+}
+
+function failResult(kind, message) {
+    return {
+        httpStatus: 0,
+        json: null,
+        errors: [{ message }],
+        error: kind,          // "network" | "timeout"
+        retryAfter: 0,
+        rateLimited: false
+    };
+}
+
+function syntheticAuth(message) {
+    return {
+        httpStatus: 401,
+        json: null,
+        errors: [{ message, status: 401 }],
+        error: null,
+        retryAfter: 0,
+        rateLimited: false
+    };
 }
 
 // Transport 1: GM_xmlhttpRequest (tanpa Origin halaman)
@@ -350,50 +565,50 @@ function rawRequest(url, query, variables, token) {
 
         if (token) headers.Authorization = "Bearer " + token;
 
-        GM_xmlhttpRequest({
-            method: "POST",
-            url,
-            headers,
-            data: JSON.stringify({ query, variables }),
+        let finished = false;
+        let handle = null;
 
-            onload: response => {
+        const finish = result => {
+            if (finished) return;
+            finished = true;
+            clearTimeout(guard);
+            resolve(result);
+        };
 
-                try {
+        // Penjaga cadangan: kalau GM tidak pernah memanggil callback apa pun
+        const guard = setTimeout(() => {
+            try { if (handle && handle.abort) handle.abort(); } catch (e) { /* ignore */ }
+            finish(failResult("timeout", "Timeout"));
+        }, REQUEST_TIMEOUT + 3000);
 
-                    const json = JSON.parse(response.responseText);
+        try {
 
-                    resolve({
-                        httpStatus: response.status,
-                        json,
-                        errors: json.errors || [],
-                        error: null
-                    });
+            handle = GM_xmlhttpRequest({
+                method: "POST",
+                url,
+                headers,
+                data: JSON.stringify({ query, variables }),
+                timeout: REQUEST_TIMEOUT,
 
-                } catch (err) {
+                onload: response => {
 
-                    resolve({
-                        httpStatus: response.status,
-                        json: null,
-                        errors: [{ message: "JSON Parse Error (HTTP " + response.status + ")" }],
-                        error: "parse"
-                    });
-                }
-            },
+                    const m = /^retry-after:\s*(\d+)/im.exec(response.responseHeaders || "");
 
-            onerror: () => resolve({
-                httpStatus: 0,
-                json: null,
-                errors: [{ message: "Network Error" }],
-                error: "network"
-            }),
+                    finish(buildResult(
+                        response.status,
+                        response.responseText,
+                        m ? parseInt(m[1], 10) : 0
+                    ));
+                },
 
-            ontimeout: () => resolve({
-                httpStatus: 0,
-                json: null,
-                errors: [{ message: "Timeout" }],
-                error: "network"
-            })
-        });
+                onerror: () => finish(failResult("network", "Network Error")),
+                ontimeout: () => finish(failResult("timeout", "Timeout")),
+                onabort: () => finish(failResult("network", "Aborted"))
+            });
+
+        } catch (e) {
+            finish(failResult("network", "Request failed: " + (e && e.message)));
+        }
     });
 }
 
@@ -407,46 +622,32 @@ async function fetchRequest(url, query, variables, token) {
 
     if (token) headers.Authorization = "Bearer " + token;
 
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT) : null;
+
     try {
 
         const resp = await fetch(url, {
             method: "POST",
             credentials: "include",
             headers,
-            body: JSON.stringify({ query, variables })
+            body: JSON.stringify({ query, variables }),
+            signal: ctrl ? ctrl.signal : undefined
         });
 
         const text = await resp.text();
 
-        try {
-
-            const json = JSON.parse(text);
-
-            return {
-                httpStatus: resp.status,
-                json,
-                errors: json.errors || [],
-                error: null
-            };
-
-        } catch (e) {
-
-            return {
-                httpStatus: resp.status,
-                json: null,
-                errors: [{ message: "JSON Parse Error (HTTP " + resp.status + ")" }],
-                error: "parse"
-            };
-        }
+        return buildResult(resp.status, text, parseRetryAfter(resp.headers.get("retry-after")));
 
     } catch (e) {
 
-        return {
-            httpStatus: 0,
-            json: null,
-            errors: [{ message: "Network Error" }],
-            error: "network"
-        };
+        if (e && e.name === "AbortError") return failResult("timeout", "Timeout");
+
+        return failResult("network", "Network Error");
+
+    } finally {
+
+        if (timer) clearTimeout(timer);
     }
 }
 
@@ -455,7 +656,7 @@ function authFail(r) {
     if (r.httpStatus === 401 || r.httpStatus === 403) return true;
 
     return (r.errors || []).some(e =>
-        /unauthenticated|unauthorized|invalid token|log in|forbidden/i.test(e.message || "") ||
+        /unauthenticated|unauthorized|invalid token|not logged in|must be logged in|forbidden/i.test(e.message || "") ||
         e.status === 401 || e.status === 403
     );
 }
@@ -475,56 +676,128 @@ function buildAttempts(token) {
     return list;
 }
 
-// Coba transport satu per satu; yang berhasil diingat untuk request berikutnya
-async function gql(query, variables) {
+// Hanya ganti transport kalau request PASTI belum dieksekusi server (auth gagal / endpoint salah).
+// 404 yang berisi error GraphQL (mis. "Not Found" untuk activity terhapus) BUKAN endpoint rusak.
+function transportBroken(r) {
+
+    if (authFail(r)) return true;
+
+    if (
+        (r.httpStatus === 404 || r.httpStatus === 405) &&
+        !(r.json && r.json.errors && r.json.errors.length)
+    ) {
+        return true;
+    }
+
+    return false;
+}
+
+// Probe memakai query baca-saja (Viewer), bukan mutation toggle, jadi tidak ada risiko ter-unlike
+// dan tidak ada ledakan request di awal (hanya 1 probe, dipakai bersama oleh semua worker)
+async function probeTransport() {
 
     const token = getToken();
 
-    const attempts = buildAttempts(token);
+    let list = buildAttempts(token).filter(a => !badTransports.has(a.name));
 
-    if (workingTransport) {
-        attempts.sort((a, b) =>
-            (a.name === workingTransport ? -1 : 0) -
-            (b.name === workingTransport ? -1 : 0)
-        );
+    if (list.length === 0) {
+        // Semua transport pernah gagal: reset supaya probe berikutnya mencoba dari awal
+        badTransports.clear();
+        return { fail: syntheticAuth("Tidak ada transport yang terautentikasi (belum login / token tidak valid)") };
     }
 
     let best = null;
 
-    for (const at of attempts) {
+    for (const at of list) {
 
-        const r = await at.run(query, variables);
+        const r = await at.run(PROBE_QUERY, {});
 
         r.transport = at.name;
 
-        const broken =
-            r.error ||
-            r.httpStatus === 404 ||
-            r.httpStatus === 405 ||
-            authFail(r);
+        if (r.rateLimited || (r.errors || []).some(e => e.status === 429 || /too many/i.test(e.message || ""))) {
+            return { fail: r };
+        }
 
-        if (!broken) {
+        const viewer = r.json && r.json.data && r.json.data.Viewer;
+
+        if (viewer && !r.error) {
             workingTransport = at.name;
-            return r;
+            return { at };
         }
 
         if (!best || (best.error && !r.error)) best = r;
     }
 
-    return best;
+    if (best && !best.error && best.httpStatus < 500 && !authFail(best)) {
+        return { fail: syntheticAuth("Viewer kosong: belum login atau token tidak valid") };
+    }
+
+    return { fail: best };
 }
 
-function classify(r) {
+async function ensureTransport() {
+
+    if (workingTransport) {
+
+        const at = buildAttempts(getToken()).find(a => a.name === workingTransport);
+
+        if (at) return { at };
+
+        workingTransport = null;
+    }
+
+    if (!probePromise) {
+        probePromise = probeTransport().finally(() => { probePromise = null; });
+    }
+
+    return probePromise;
+}
+
+async function gql(query, variables) {
+
+    let last = null;
+
+    for (let i = 0; i < 2; i++) {
+
+        const t = await ensureTransport();
+
+        if (!t.at) return t.fail;
+
+        const r = await t.at.run(query, variables);
+
+        r.transport = t.at.name;
+
+        if (transportBroken(r)) {
+
+            badTransports.add(t.at.name);
+
+            if (workingTransport === t.at.name) workingTransport = null;
+
+            last = r;
+            continue;
+        }
+
+        return r;
+    }
+
+    return last;
+}
+
+// Klasifikasi yang dipakai bersama oleh toggle dan pengecekan status
+function classifyCommon(r) {
 
     const first = (r.errors && r.errors[0]) || {};
     const message = first.message || "";
     const status = first.status || r.httpStatus || 0;
 
     if (
+        r.rateLimited ||
         status === 429 ||
-        r.httpStatus === 429 ||
-        /too many/i.test(message)
+        /too many|rate.?limit/i.test(message)
     ) {
+
+        if (r.retryAfter) lastRetryAfter = Math.max(lastRetryAfter, r.retryAfter);
+
         return { kind: "ratelimit", message, status };
     }
 
@@ -535,6 +808,28 @@ function classify(r) {
     if (authFail(r)) {
         return { kind: "auth", message, status };
     }
+
+    if ((status === 404 || r.httpStatus === 404) && /not found/i.test(message)) {
+        return { kind: "notfound", message, status };
+    }
+
+    // Timeout / network / body bukan JSON / 5xx: hasilnya TIDAK jelas, jangan dianggap gagal permanen
+    if (r.error || r.httpStatus >= 500 || r.httpStatus === 408) {
+        return { kind: "transient", message: message || ("HTTP " + r.httpStatus), status };
+    }
+
+    return null;
+}
+
+function classifyToggle(r) {
+
+    const c = classifyCommon(r);
+
+    if (c) return c;
+
+    const first = (r.errors && r.errors[0]) || {};
+    const message = first.message || "";
+    const status = first.status || r.httpStatus || 0;
 
     const liked = r.json && r.json.data && r.json.data.ToggleLike
         ? r.json.data.ToggleLike.isLiked
@@ -553,34 +848,193 @@ async function toggle(id) {
 
     const r = await gql(TOGGLE_MUTATION, { id, type: "ACTIVITY" });
 
-    return classify(r);
+    return classifyToggle(r);
+}
+
+// Cek status like tanpa mengubah apa pun
+// kind: liked | notliked | ratelimit | auth | cannot | notfound | unknown
+async function getState(id) {
+
+    const r = await gql(STATE_QUERY, { id });
+
+    const c = classifyCommon(r);
+
+    if (c) {
+        return { kind: c.kind === "transient" ? "unknown" : c.kind, message: c.message };
+    }
+
+    const a = r.json && r.json.data && r.json.data.Activity;
+
+    if (a && typeof a.isLiked === "boolean") {
+        return { kind: a.isLiked ? "liked" : "notliked" };
+    }
+
+    return { kind: "unknown", message: "State not readable" };
+}
+
+// Pastikan activity berakhir dalam keadaan ter-like. Berbasis status (cek dulu, baru toggle),
+// jadi aman dipakai ulang setelah timeout/respons tidak jelas tanpa risiko ter-unlike.
+// return: liked | ratelimit | auth | cannot | notfound | fail
+async function ensureLiked(id) {
+
+    for (let i = 0; i < 3; i++) {
+
+        const st = await getState(id);
+
+        if (st.kind === "liked") return "liked";
+
+        if (
+            st.kind === "ratelimit" ||
+            st.kind === "auth" ||
+            st.kind === "cannot" ||
+            st.kind === "notfound"
+        ) {
+            return st.kind;
+        }
+
+        if (st.kind === "notliked") {
+
+            const t = await toggle(id);
+
+            if (t.kind === "liked") return "liked";
+
+            if (
+                t.kind === "ratelimit" ||
+                t.kind === "auth" ||
+                t.kind === "cannot" ||
+                t.kind === "notfound"
+            ) {
+                return t.kind;
+            }
+
+            // "unliked" (status berubah di tengah jalan) / transient / error: cek ulang di putaran berikutnya
+        }
+
+        await sleep(500 * (i + 1));
+    }
+
+    return "fail";
+}
+
+function takeWaitSeconds() {
+
+    const wait = Math.min(300, Math.max(RATE_LIMIT_WAIT, lastRetryAfter ? lastRetryAfter + 3 : 0));
+
+    lastRetryAfter = 0;
+
+    return wait;
 }
 
 // ===== UI ELEMENTS =====
 
-const BTN_STYLE =
-    "margin-left:10px;padding:6px 10px;border:0;border-radius:6px;color:#fff;cursor:pointer;";
+const ICONS = {
+    chevron: '<polyline points="6 9 12 15 18 9"/>',
+    like: '<path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/>',
+    auto: '<polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>',
+    log: '<line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>',
+    debug: '<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>',
+    token: '<path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.778-7.778zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/>',
+    clear: '<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>'
+};
 
-function makeBtn(text, bg) {
+function svgIcon(inner, size) {
+    return '<svg viewBox="0 0 24 24" width="' + size + '" height="' + size + '" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + inner + '</svg>';
+}
+
+// Item dropdown: ikon + label + hint keybind (tanpa warna latar)
+function makeItem(label, icon, key) {
+
     const b = document.createElement("button");
-    b.textContent = text;
-    b.style = BTN_STYLE + "background:" + bg + ";";
+    b.type = "button";
+    b.className = "al-item";
+
+    const ico = document.createElement("span");
+    ico.className = "al-ico";
+    ico.innerHTML = svgIcon(icon, 15);
+
+    const lab = document.createElement("span");
+    lab.className = "al-label";
+    lab.textContent = label;
+
+    const k = document.createElement("span");
+    k.className = "al-key";
+    k.textContent = key;
+
+    b.appendChild(ico);
+    b.appendChild(lab);
+    b.appendChild(k);
+
+    b._label = lab;
+
     return b;
 }
 
-const toolbar = document.createElement("span");
-toolbar.id = "al-toolbar";
+function makeSep() {
+    const s = document.createElement("div");
+    s.className = "al-sep";
+    return s;
+}
 
-const autoBtn = makeBtn("Like", "#e85d75");
+const autoBtn = makeItem("Like", ICONS.like, "[");
 autoBtn.id = "al-btn";
 
-const contBtn = makeBtn("Auto: OFF", "#6b7280");
-const logBtn = makeBtn("Log", "#3b82f6");
-const dbgBtn = makeBtn("Debug", "#8b5cf6");
-const tokenBtn = makeBtn("Token", "#0ea5e9");
-const clearBtn = makeBtn("Clear", "#ef4444");
+const contBtn = makeItem("Auto: OFF", ICONS.auto, "\\");
+const contLabel = contBtn._label;
 
-[autoBtn, contBtn, logBtn, dbgBtn, tokenBtn, clearBtn].forEach(b => toolbar.appendChild(b));
+const logBtn = makeItem("Log", ICONS.log, "]");
+const dbgBtn = makeItem("Debug", ICONS.debug, "-");
+const tokenBtn = makeItem("Token", ICONS.token, "0");
+const clearBtn = makeItem("Clear", ICONS.clear, "=");
+
+// Trigger dropdown (gaya link navbar AniList)
+const trigger = document.createElement("button");
+trigger.type = "button";
+trigger.className = "al-trigger";
+
+const trigText = document.createElement("span");
+trigText.textContent = "AutoLiker";
+
+const trigChev = document.createElement("span");
+trigChev.className = "al-chev";
+trigChev.innerHTML = svgIcon(ICONS.chevron, 12);
+
+trigger.appendChild(trigText);
+trigger.appendChild(trigChev);
+
+const card = document.createElement("div");
+card.className = "al-card";
+
+[autoBtn, contBtn, makeSep(), logBtn, dbgBtn, makeSep(), tokenBtn, clearBtn].forEach(el => card.appendChild(el));
+
+// Index untuk animasi muncul bertahap
+[...card.children].forEach((el, i) => el.style.setProperty("--i", i));
+
+const pop = document.createElement("div");
+pop.className = "al-pop";
+pop.appendChild(card);
+
+const anchor = document.createElement("div");
+anchor.className = "al-anchor";
+anchor.appendChild(trigger);
+anchor.appendChild(pop);
+
+// Titik notifikasi di kanan trigger (warna/animasi sama dengan overlay status)
+const menuDot = document.createElement("span");
+menuDot.className = "al-dot";
+
+const toolbar = document.createElement("div");
+toolbar.id = "al-toolbar";
+toolbar.className = "al-menu";
+toolbar.appendChild(anchor);
+toolbar.appendChild(menuDot);
+
+// Hover membuka otomatis (CSS). Klik hanya untuk layar sentuh.
+trigger.addEventListener("click", () => toolbar.classList.toggle("al-open"));
+toolbar.addEventListener("mouseleave", () => toolbar.classList.remove("al-open"));
+
+document.addEventListener("click", e => {
+    if (!toolbar.contains(e.target)) toolbar.classList.remove("al-open");
+});
 
 function mountToolbar() {
 
@@ -599,7 +1053,7 @@ function mountToolbar() {
     if (Date.now() - startTs > 4000 && document.body) {
 
         toolbar.style =
-            "position:fixed;bottom:20px;left:20px;z-index:9999;display:flex;gap:0;";
+            "position:fixed;top:14px;left:20px;z-index:10000;";
 
         document.body.appendChild(toolbar);
     }
@@ -672,6 +1126,203 @@ styleTag.textContent = `
         0%, 100% { opacity: 1; transform: scale(1); }
         50% { opacity: 0.35; transform: scale(0.8); }
     }
+
+    @keyframes al-spin {
+        to { transform: rotate(360deg); }
+    }
+
+    .al-menu {
+        position: relative;
+        display: inline-flex;
+        align-items: center;
+        align-self: center;
+        margin-left: 12px;
+        font-family: inherit;
+        user-select: none;
+    }
+
+    .al-anchor {
+        position: relative;
+        display: inline-flex;
+    }
+
+    .al-trigger {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 8px 12px;
+        border: 0;
+        border-radius: 4px;
+        background: transparent;
+        color: rgb(var(--color-text, 159, 173, 189));
+        font: inherit;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: color .18s ease, background-color .18s ease;
+    }
+
+    .al-chev {
+        display: inline-flex;
+        transition: transform .28s cubic-bezier(.2, .8, .2, 1);
+    }
+
+    .al-anchor:hover .al-trigger,
+    .al-menu.al-open .al-trigger {
+        color: rgb(var(--color-blue, 61, 180, 242));
+        background: rgba(159, 173, 189, .08);
+    }
+
+    .al-anchor:hover .al-chev,
+    .al-menu.al-open .al-chev {
+        transform: rotate(180deg);
+    }
+
+    /* padding-top = jembatan hover antara trigger dan kartu supaya menu tidak menutup di celah */
+    .al-pop {
+        position: absolute;
+        top: 100%;
+        left: 50%;
+        padding-top: 8px;
+        z-index: 10001;
+        opacity: 0;
+        visibility: hidden;
+        pointer-events: none;
+        transform: translate(-50%, -10px);
+        transition:
+            opacity .2s ease .14s,
+            transform .24s cubic-bezier(.2, .8, .2, 1) .14s,
+            visibility 0s linear .38s;
+    }
+
+    .al-anchor:hover .al-pop,
+    .al-menu.al-open .al-pop {
+        opacity: 1;
+        visibility: visible;
+        pointer-events: auto;
+        transform: translate(-50%, 0);
+        transition:
+            opacity .2s ease,
+            transform .26s cubic-bezier(.2, .8, .2, 1),
+            visibility 0s;
+    }
+
+    .al-card {
+        min-width: 214px;
+        padding: 6px;
+        border-radius: 6px;
+        background: rgba(var(--color-foreground, 21, 31, 46), .88);
+        -webkit-backdrop-filter: blur(12px);
+        backdrop-filter: blur(12px);
+        border: 1px solid rgba(159, 173, 189, .08);
+        box-shadow: 0 14px 34px rgba(0, 0, 0, .35);
+    }
+
+    .al-item {
+        appearance: none;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        width: 100%;
+        padding: 8px 10px;
+        border: 0;
+        border-radius: 4px;
+        background: transparent;
+        color: rgb(var(--color-text, 159, 173, 189));
+        font: inherit;
+        font-size: 13px;
+        font-weight: 500;
+        text-align: left;
+        cursor: pointer;
+        opacity: 0;
+        transform: translateY(-5px);
+        transition:
+            opacity .2s ease,
+            transform .2s ease,
+            background-color .16s ease,
+            color .16s ease;
+    }
+
+    .al-anchor:hover .al-item,
+    .al-menu.al-open .al-item {
+        opacity: 1;
+        transform: none;
+        transition-delay: calc(var(--i, 0) * 28ms + 40ms), calc(var(--i, 0) * 28ms + 40ms), 0s, 0s;
+    }
+
+    .al-item:hover:not(:disabled) {
+        background: rgba(159, 173, 189, .1);
+        color: rgb(var(--color-blue, 61, 180, 242));
+    }
+
+    .al-item:active:not(:disabled) {
+        background: rgba(159, 173, 189, .16);
+    }
+
+    .al-item:disabled {
+        cursor: not-allowed;
+    }
+
+    .al-item:disabled > * {
+        opacity: .4;
+    }
+
+    .al-item.on {
+        color: rgb(var(--color-blue, 61, 180, 242));
+    }
+
+    .al-item.on .al-ico svg {
+        animation: al-spin 2.4s linear infinite;
+    }
+
+    .al-ico {
+        display: inline-flex;
+        justify-content: center;
+        width: 16px;
+        transition: transform .2s cubic-bezier(.2, .8, .2, 1);
+    }
+
+    .al-item:hover:not(:disabled) .al-ico {
+        transform: translateX(2px) scale(1.12);
+    }
+
+    .al-label {
+        flex: 1;
+    }
+
+    .al-key {
+        padding: 3px 6px;
+        border-radius: 3px;
+        background: rgba(159, 173, 189, .12);
+        font-family: ui-monospace, Consolas, monospace;
+        font-size: 10px;
+        line-height: 1;
+        opacity: .8;
+    }
+
+    .al-sep {
+        height: 1px;
+        margin: 5px 4px;
+        background: rgba(159, 173, 189, .12);
+    }
+
+    .al-dot {
+        flex: none;
+        width: 0;
+        height: 8px;
+        margin-left: 0;
+        border-radius: 50%;
+        background: #9ca3af;
+        opacity: 0;
+        transition: width .2s ease, margin-left .2s ease, opacity .2s ease;
+    }
+
+    .al-dot.show {
+        width: 8px;
+        margin-left: 8px;
+        opacity: 1;
+        animation: al-pulse 1.2s infinite;
+    }
 `;
 
 document.head.appendChild(styleTag);
@@ -701,9 +1352,26 @@ const STATUS_COLORS = {
     error:  "#f87171"
 };
 
+let dotType = "like";
+
+// Titik di kanan tombol dropdown: tampil saat ada status, auto mode, atau like manual berjalan
+function refreshDot() {
+
+    const on = !!statusLine.textContent || autoMode || !!busy;
+
+    menuDot.classList.toggle("show", on);
+    menuDot.style.background = STATUS_COLORS[dotType] || "#9ca3af";
+}
+
+setInterval(refreshDot, 400);
+
 function setStatus(msg, type) {
 
     statusLine.textContent = msg;
+
+    if (msg) dotType = type || dotType;
+
+    refreshDot();
 
     if (!msg) {
         overlay.style.opacity = "0";
@@ -728,8 +1396,10 @@ function setAutoMode(on) {
 
     autoMode = on;
 
-    contBtn.textContent = on ? "Auto: ON" : "Auto: OFF";
-    contBtn.style = BTN_STYLE + (on ? "background:#16a34a;" : "background:#6b7280;");
+    contLabel.textContent = on ? "Auto: ON" : "Auto: OFF";
+    contBtn.classList.toggle("on", on);
+
+    refreshDot();
 
     if (!on) setStatus("");
 }
@@ -779,6 +1449,31 @@ function flushSave() {
     saveCache();
 }
 
+// likedCache hanya diisi setelah like TERKONFIRMASI
+function addLiked(id) {
+    countLike();
+    likedCache.add(id);
+    skipCache.delete(id);
+    pendingRestore.delete(id);
+    attempts.delete(id);
+    restoreFails.delete(id);
+    scheduleSave();
+}
+
+// activity yang memang tidak bisa di-like (permanen); TIDAK masuk likedCache
+function addSkip(id) {
+    skipCache.add(id);
+    pendingRestore.delete(id);
+    attempts.delete(id);
+    restoreFails.delete(id);
+    scheduleSave();
+}
+
+function addPending(id) {
+    pendingRestore.add(id);
+    scheduleSave();
+}
+
 const markQueue = [];
 let markScheduled = false;
 
@@ -810,28 +1505,68 @@ function flushMarks() {
 // status: "empty" | "done" | "ratelimit" | "autherror" | "error"
 async function runBatch() {
 
+    consecutiveErrors = 0;
+    transientStreak = 0;
+
     // Kembalikan like yang sempat ter-unlike tidak sengaja
     for (const id of [...pendingRestore]) {
 
-        const back = await toggle(id);
+        const k = await ensureLiked(id);
 
-        if (back.kind === "liked") {
-            pendingRestore.delete(id);
+        if (k === "liked") {
+            addLiked(id);
             log(`↩ Restored like ${id}`);
-        } else if (back.kind === "ratelimit") {
-            return { status: "ratelimit", success: 0, skipped: 0 };
-        } else if (back.kind === "auth") {
+        } else if (k === "ratelimit") {
+            flushSave();
+            return { status: "ratelimit", success: 0, skipped: 0, suspected: false };
+        } else if (k === "auth") {
+            flushSave();
             return { status: "autherror", success: 0, skipped: 0 };
+        } else if (k === "cannot" || k === "notfound") {
+            addSkip(id);
+            log(`⏭ Restore skipped ${id} (${k})`);
         } else {
-            pendingRestore.delete(id);
-            log(`⚠ Restore failed ${id}`);
+
+            const n = (restoreFails.get(id) || 0) + 1;
+
+            restoreFails.set(id, n);
+
+            if (n >= MAX_ATTEMPTS) {
+                pendingRestore.delete(id);
+                restoreFails.delete(id);
+                log(`⚠ Gave up restoring ${id}`);
+            } else {
+                log(`⚠ Restore failed ${id} (will retry)`);
+            }
         }
     }
 
-    const activities = collect();
+    flushSave();
 
-    if (activities.length === 0) {
+    const all = collect();
+
+    if (all.length === 0) {
         return { status: "empty", success: 0, skipped: 0 };
+    }
+
+    // Batasi per jendela: maksimal LIKE_LIMIT like, lalu 1 activity sebagai probe untuk cek apakah sudah kena limit
+    const used = currentWindowLikes();
+
+    let probe = false;
+    let activities;
+
+    if (used >= LIKE_LIMIT) {
+
+        probe = true;
+        activities = all.slice(0, 1);
+
+        resetWindow();
+
+        log(`🔎 ${used} likes done, checking the limit with 1 activity`);
+
+    } else {
+
+        activities = all.slice(0, LIKE_LIMIT - used);
     }
 
     const total = activities.length;
@@ -845,11 +1580,11 @@ async function runBatch() {
     let stop = null;
     let lastStatus = 0;
 
-    function setStop(status, msg) {
+    function setStop(status, msg, suspected) {
 
         if (stop) return;
 
-        stop = { status };
+        stop = { status, suspected: !!suspected };
 
         if (msg) log(msg);
     }
@@ -864,63 +1599,133 @@ async function runBatch() {
         }
     }
 
+    // Gagal tanpa kepastian: JANGAN masuk cache, coba lagi nanti; baru dilewati (sesi ini saja) setelah MAX_ATTEMPTS
+    function bumpAttempt(activity, reason) {
+
+        const n = (attempts.get(activity.id) || 0) + 1;
+
+        attempts.set(activity.id, n);
+
+        if (n >= MAX_ATTEMPTS) {
+            sessionSkip.add(activity.id);
+            skipped++;
+            log(`⏭ Gave up on ${activity.id} after ${n} attempts (${reason})`);
+        } else {
+            log(`⚠ ${activity.id} not confirmed (${reason}), will retry (${n}/${MAX_ATTEMPTS})`);
+        }
+    }
+
+    // Hasil akhir dari ensureLiked()
+    function applyOutcome(activity, k, wasUnliked) {
+
+        switch (k) {
+
+            case "liked":
+
+                transientStreak = 0;
+                consecutiveErrors = 0;
+
+                addLiked(activity.id);
+
+                if (wasUnliked) {
+                    skipped++;
+                    queueMark(activity.btn, false);
+                    log(`↩ Restored ${activity.id}`);
+                } else {
+                    success++;
+                    queueMark(activity.btn, true);
+                    log(`✔ ${activity.user} (confirmed)`);
+                }
+
+                return;
+
+            case "ratelimit":
+
+                if (wasUnliked) addPending(activity.id);
+
+                setStop("ratelimit", "⛔ Rate limit reached (timeout)");
+                return;
+
+            case "auth":
+
+                if (wasUnliked) addPending(activity.id);
+
+                setStop("autherror", "🔒 Auth error while verifying like");
+                return;
+
+            case "cannot":
+            case "notfound":
+
+                skipped++;
+                addSkip(activity.id);
+
+                log(`⏭ Skipped ${activity.id} (${activity.user}: ${k})`);
+                return;
+
+            default: {
+
+                // Tidak ada respons yang jelas: kalau berulang, kemungkinan besar rate limit / koneksi
+                if (wasUnliked) addPending(activity.id);
+
+                transientStreak++;
+
+                if (transientStreak >= TRANSIENT_STREAK_LIMIT) {
+                    setStop(
+                        "ratelimit",
+                        `⛔ ${transientStreak} requests without a clear response, assuming rate limit`,
+                        true
+                    );
+                    return;
+                }
+
+                bumpAttempt(activity, "no clear response");
+            }
+        }
+    }
+
     async function handle(activity) {
 
-        const res = await toggle(activity.id);
+        const id = activity.id;
+        const res = await toggle(id);
 
         switch (res.kind) {
 
             case "liked":
 
-                success++;
+                transientStreak = 0;
                 consecutiveErrors = 0;
+                success++;
 
-                likedCache.add(activity.id);
-                scheduleSave();
-
+                addLiked(id);
                 queueMark(activity.btn, true);
 
                 log(`✔ ${activity.user}`);
                 break;
 
-            case "unliked": {
+            case "unliked":
 
-                // Ternyata sudah ter-like sebelumnya, tadi malah ter-unlike -> like lagi
-                log(`↩ ${activity.id} was already liked, restoring`);
+                // Ternyata sudah ter-like sebelumnya, tadi malah ter-unlike -> like lagi (dikonfirmasi dulu baru di-cache)
+                transientStreak = 0;
+                log(`↩ ${id} was already liked, restoring`);
 
-                likedCache.add(activity.id);
-                scheduleSave();
-
-                const back = await toggle(activity.id);
-
-                if (back.kind === "liked") {
-                    skipped++;
-                    queueMark(activity.btn, false);
-                } else if (back.kind === "ratelimit") {
-                    pendingRestore.add(activity.id);
-                    setStop("ratelimit", "⛔ Rate limit reached (1 minute timeout)");
-                } else {
-                    log(`⚠ Could not restore like ${activity.id}: ${back.message}`);
-                }
-
+                applyOutcome(activity, await ensureLiked(id), true);
                 break;
-            }
 
             case "ratelimit":
 
-                // Tidak di-cache: akan dicoba lagi setelah timeout
-                setStop("ratelimit", "⛔ Rate limit reached (1 minute timeout)");
+                // Tidak di-cache, tidak di-skip: akan dicoba lagi setelah timeout
+                setStop("ratelimit", "⛔ Rate limit reached (timeout)");
                 break;
 
             case "cannot":
+            case "notfound":
 
                 skipped++;
                 consecutiveErrors = 0;
 
-                likedCache.add(activity.id);
-                scheduleSave();
+                addSkip(id);
 
-                log(`⏭ Skipped ${activity.id} (${activity.user} cannot receive likes)`);
+                log(`⏭ Skipped ${id} (${activity.user}: ${res.kind === "cannot" ? "cannot receive likes" : "not found"})`);
                 break;
 
             case "auth":
@@ -936,16 +1741,23 @@ async function runBatch() {
 
                 break;
 
+            case "transient":
+
+                // Timeout / network / respons rusak: toggle mungkin sudah diproses server.
+                // Cek statusnya dulu (baca-saja), jangan toggle ulang buta-butaan.
+                log(`⏳ ${id}: ${res.message}, verifying...`);
+
+                applyOutcome(activity, await ensureLiked(id), false);
+                break;
+
             default:
 
                 consecutiveErrors++;
 
-                log(`❌ Failed activity ${activity.id}`);
+                log(`❌ Failed activity ${id}`);
                 log(`📄 Error: ${JSON.stringify(res.errors || res.message)}`);
 
-                // Tidak disimpan permanen, hanya dilewati selama sesi ini
-                sessionSkip.add(activity.id);
-                skipped++;
+                bumpAttempt(activity, "error");
 
                 if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
                     setStop("error", `⛔ ${MAX_CONSECUTIVE_ERRORS} errors in a row, stopping.`);
@@ -963,7 +1775,22 @@ async function runBatch() {
 
             if (i >= total) return;
 
-            await handle(activities[i]);
+            try {
+
+                await handle(activities[i]);
+
+            } catch (e) {
+
+                consecutiveErrors++;
+
+                log(`💥 Unexpected error on ${activities[i].id}: ${e && e.message}`);
+
+                bumpAttempt(activities[i], "exception");
+
+                if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+                    setStop("error", `⛔ ${MAX_CONSECUTIVE_ERRORS} errors in a row, stopping.`);
+                }
+            }
 
             done++;
             updateProgress();
@@ -974,13 +1801,29 @@ async function runBatch() {
 
     setStatus(`Liking 0/${total}`, "like");
 
-    await Promise.all(
-        Array.from({ length: Math.min(CONCURRENCY, total) }, worker)
-    );
+    try {
 
-    flushSave();
+        await Promise.all(
+            Array.from({ length: Math.min(CONCURRENCY, total) }, worker)
+        );
 
-    if (stop) return { status: stop.status, success, skipped };
+    } finally {
+
+        flushSave();
+    }
+
+    if (stop) {
+
+        // Kena limit: tandai jendela penuh supaya run berikutnya memulai dengan probe, bukan burst
+        if (stop.status === "ratelimit") {
+            windowLikes = LIKE_LIMIT;
+            windowStart = Date.now();
+        }
+
+        return { status: stop.status, success, skipped, suspected: stop.suspected };
+    }
+
+    if (probe && success > 0) log("✅ Probe passed, not rate limited yet");
 
     log(`${success} liked | ${skipped} skipped.`);
     log(`IDs: ${likedCache.size}`);
@@ -1062,64 +1905,99 @@ async function autoLoop() {
 
     busy = "auto";
     autoBtn.disabled = true;
+    suspectCycles = 0;
 
     log("▶ Auto mode started");
 
-    while (autoMode) {
+    try {
 
-        const r = await runBatch();
+        while (autoMode) {
 
-        if (!autoMode) break;
+            const r = await runBatch();
 
-        if (r.status === "ratelimit") {
+            if (!autoMode) break;
 
-            const ok = await countdown(RATE_LIMIT_WAIT);
+            if (r.success > 0) suspectCycles = 0;
 
-            if (!ok) break;
+            if (r.status === "ratelimit") {
 
-            log("🔄 Timeout selesai, melanjutkan...");
+                if (r.suspected) {
 
-            setStatus("Resuming...", "resume");
-            await sleep(1500);
+                    suspectCycles++;
 
-            continue;
+                    if (suspectCycles >= SUSPECT_CYCLES_MAX) {
+
+                        log("⛔ Requests keep failing without any success. Cek koneksi internet / login, lalu jalankan lagi.");
+                        setAutoMode(false);
+                        flashStatus("Requests failing · stopped", "error", 8000);
+                        break;
+                    }
+                }
+
+                const wait = takeWaitSeconds();
+
+                log(`⏸ Menunggu ${wait} detik...`);
+
+                const ok = await countdown(wait);
+
+                if (!ok) break;
+
+                resetWindow();
+
+                log("🔄 Timeout selesai, melanjutkan...");
+
+                setStatus("Resuming...", "resume");
+                await sleep(1500);
+
+                continue;
+            }
+
+            if (r.status === "autherror") {
+
+                log("🔒 Berhenti: tidak terautentikasi. Tekan Debug untuk detail.");
+                setAutoMode(false);
+                flashStatus("Auth error · see log", "error", 8000);
+                break;
+            }
+
+            if (r.status === "error") {
+
+                setAutoMode(false);
+                flashStatus("Errors · see log", "error", 8000);
+                break;
+            }
+
+            if (r.status === "done") continue;
+
+            // "empty": scroll & load more
+            const found = await scrollAndLoad();
+
+            if (!autoMode) break;
+
+            if (!found) {
+
+                log("🏁 Tidak ada activity baru lagi. Auto mode berhenti.");
+                setAutoMode(false);
+                flashStatus("Finished · no new activities", "done", 5000);
+                break;
+            }
         }
 
-        if (r.status === "autherror") {
+    } catch (e) {
 
-            log("🔒 Berhenti: tidak terautentikasi. Tekan Debug untuk detail.");
-            setAutoMode(false);
-            flashStatus("Auth error · see log", "error", 8000);
-            break;
-        }
+        log(`💥 Auto mode crashed: ${e && e.message}`);
+        setAutoMode(false);
+        flashStatus("Crashed · see log", "error", 8000);
 
-        if (r.status === "error") {
+    } finally {
 
-            setAutoMode(false);
-            flashStatus("Errors · see log", "error", 8000);
-            break;
-        }
+        flushSave();
 
-        if (r.status === "done") continue;
+        log("⏹ Auto mode stopped");
 
-        // "empty": scroll & load more
-        const found = await scrollAndLoad();
-
-        if (!autoMode) break;
-
-        if (!found) {
-
-            log("🏁 Tidak ada activity baru lagi. Auto mode berhenti.");
-            setAutoMode(false);
-            flashStatus("Finished · no new activities", "done", 5000);
-            break;
-        }
+        busy = false;
+        autoBtn.disabled = false;
     }
-
-    log("⏹ Auto mode stopped");
-
-    busy = false;
-    autoBtn.disabled = false;
 }
 
 // ===== DEBUG =====
@@ -1139,16 +2017,18 @@ async function diagnose() {
 
     panel.style.display = "block";
 
+    tokenMemo = null;
+
     const { list, stats } = scan();
 
     const info = getTokenInfo();
 
     log(
-        `Hearts:${stats.buttons} reply:${stats.replies} liked:${stats.liked} noId:${stats.noId} black:${stats.black} cached:${stats.cached} skip:${stats.skipped} dup:${stats.dup} TODO:${list.length}`
+        `Hearts:${stats.buttons} reply:${stats.replies} liked:${stats.liked} noId:${stats.noId} black:${stats.black} cached:${stats.cached} dead:${stats.dead} skip:${stats.skipped} dup:${stats.dup} TODO:${list.length}`
     );
 
     log(
-        `Token:${info.token ? "yes (" + info.source + ")" : "no"} loadMore:${findLoadMore() ? "yes" : "no"} cache:${likedCache.size}`
+        `Token:${info.token ? "yes (" + info.source + ")" : "no"} loadMore:${findLoadMore() ? "yes" : "no"} liked:${likedCache.size} dead:${skipCache.size} pending:${pendingRestore.size}`
     );
 
     const sample = getHeartButtons()[0];
@@ -1158,7 +2038,7 @@ async function diagnose() {
     log("Sample: " + sampleChain);
 
     // Cek autentikasi tanpa me-like apa pun
-    const viewer = await gql("query{Viewer{id name}}", {});
+    const viewer = await gql(PROBE_QUERY, {});
 
     const v = viewer && viewer.json && viewer.json.data && viewer.json.data.Viewer;
 
@@ -1172,6 +2052,7 @@ async function diagnose() {
         stats,
         todo: list.length,
         transport: workingTransport,
+        badTransports: [...badTransports],
         tokenSource: info.source,
         sampleChain,
         viewer: viewer && viewer.json
@@ -1187,20 +2068,35 @@ autoBtn.onclick = async () => {
     busy = "manual";
     autoBtn.disabled = true;
 
-    const r = await runBatch();
+    let r = null;
 
-    setStatus("");
+    try {
 
-    if (r.status === "empty") {
+        r = await runBatch();
+
+    } catch (e) {
+
+        log(`💥 Error: ${e && e.message}`);
+
+    } finally {
+
+        setStatus("");
+
+        busy = false;
+        autoBtn.disabled = false;
+    }
+
+    if (!r) {
+        alert("Terjadi error tak terduga. Cek Log.");
+    } else if (r.status === "empty") {
         alert("There are no new activities to like.");
     } else if (r.status === "autherror") {
         alert("Auth error. Tekan Debug untuk detail, atau tombol Token untuk memasukkan access token AniList.");
     } else if (r.status === "error") {
         alert("Terjadi error berturut-turut. Cek Log.");
+    } else if (r.status === "ratelimit") {
+        alert("Kena rate limit. Tunggu sekitar 1 menit lalu coba lagi, atau pakai Auto mode yang menunggu otomatis.");
     }
-
-    busy = false;
-    autoBtn.disabled = false;
 };
 
 contBtn.onclick = () => {
@@ -1245,16 +2141,23 @@ tokenBtn.onclick = () => {
         log("Manual token saved.");
     }
 
-    workingTransport = null;
+    resetTokenState();
 };
 
 clearBtn.onclick = () => {
 
-    if (!confirm(`Delete ${likedCache.size} cached activities?`)) return;
+    if (!confirm(`Delete ${likedCache.size} liked + ${skipCache.size} skipped cached activities?`)) return;
 
     likedCache.clear();
+    skipCache.clear();
+    pendingRestore.clear();
     sessionSkip.clear();
-    saveCache();
+    attempts.clear();
+    restoreFails.clear();
+
+    saveSet(CACHE_KEY, likedCache, true);
+    saveSet(SKIP_KEY, skipCache, true);
+    saveSet(PENDING_KEY, pendingRestore, true);
 
     log("Cache cleared.");
     alert("Cache cleared.");
@@ -1304,7 +2207,7 @@ window.addEventListener("beforeunload", flushSave);
 
 // ===== MOUNT =====
 
-log(`Cache loaded: ${likedCache.size} activities`);
+log(`Cache loaded: ${likedCache.size} liked, ${skipCache.size} skipped, ${pendingRestore.size} pending`);
 
 let mountTimer = null;
 
